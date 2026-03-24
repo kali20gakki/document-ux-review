@@ -7,7 +7,7 @@ import re
 from pathlib import Path
 
 
-REF_RE = re.compile(r"((?:README|docs/zh/[\w./-]+)\.md:(\d+)(?:-(\d+))?)")
+REF_RE = re.compile(r"((?:[\w.-]+(?:[\\/][\w.-]+)*)\.md:(\d+)(?:-(\d+))?)")
 CODE_BLOCK_RE = re.compile(r"```(?:[\w+-]+)?\n([\s\S]*?)```")
 
 
@@ -16,7 +16,7 @@ def read_text(path: Path) -> str:
 
 
 def clean_value(text: str) -> str:
-    cleaned = text.strip()
+    cleaned = str(text or "").strip()
     if (
         cleaned.startswith("`")
         and cleaned.endswith("`")
@@ -40,6 +40,59 @@ def split_sections(markdown: str) -> dict[str, str]:
         end = matches[idx + 1].start() if idx + 1 < len(matches) else len(markdown)
         sections[title] = markdown[start:end].strip()
     return sections
+
+
+def load_json_file(path: Path, fallback):
+    text = read_text(path)
+    if not text.strip():
+        return fallback
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError:
+        return fallback
+
+
+def normalize_section_title(title: str) -> str:
+    title = re.sub(r"^\d+(?:\.\d+)*\.?\s*", "", title.strip())
+    return re.sub(r"\s+", "", title)
+
+
+def get_section_text(sections: dict[str, str], *aliases: str) -> str:
+    normalized_sections = {
+        normalize_section_title(key): value for key, value in sections.items()
+    }
+    for alias in aliases:
+        if alias in sections:
+            return sections[alias]
+        normalized_alias = normalize_section_title(alias)
+        if normalized_alias in normalized_sections:
+            return normalized_sections[normalized_alias]
+    return ""
+
+
+def normalize_table_rows(headers: list[str], rows: list[list[str]]) -> list[list[str]]:
+    if not headers:
+        return []
+    target_len = len(headers)
+    normalized_rows = []
+    for row in rows:
+        normalized = [cell.strip() for cell in row]
+        if not any(normalized):
+            continue
+        if len(normalized) < target_len:
+            normalized += [""] * (target_len - len(normalized))
+        elif len(normalized) > target_len:
+            normalized = normalized[:target_len]
+        normalized_rows.append(normalized)
+    return normalized_rows
+
+
+def first_nonempty(*values: str) -> str:
+    for value in values:
+        cleaned = str(value or "").strip()
+        if cleaned:
+            return cleaned
+    return ""
 
 
 def parse_key_values(section_text: str) -> tuple[dict[str, str], list[str]]:
@@ -245,7 +298,7 @@ def build_ref_map(texts: list[str], repo_root: Path) -> dict[str, dict]:
             if full in refs:
                 continue
             file_part, start_str, end_str = (
-                match.group(1).split(":", 1)[0],
+                match.group(1).split(":", 1)[0].replace("\\", "/"),
                 match.group(2),
                 match.group(3),
             )
@@ -295,32 +348,68 @@ def render_ref_links(text: str, ref_map: dict[str, dict]) -> str:
     return f"<div>{inline_format(text)}</div>"
 
 
+def issue_summary_from_row(row: list[str]) -> str:
+    if len(row) > 4:
+        return row[4].strip()
+    return ""
+
+
+def scenario_top_issue(scenario: dict) -> str:
+    for row in scenario.get("issue_rows", []):
+        summary = issue_summary_from_row(row)
+        if summary:
+            return summary
+    for issue in scenario.get("issues", []):
+        summary = first_nonempty(
+            issue.get("标题", ""),
+            issue.get("实际现象", ""),
+            issue.get("影响分析", ""),
+        )
+        if summary:
+            return summary
+    return "未识别关键问题"
+
+
 def scenario_from_run_dir(run_dir: Path, repo_root: Path) -> dict:
     outputs = run_dir / "outputs"
     report_text = read_text(outputs / "report.md")
     transcript_text = read_text(outputs / "transcript.md")
-    grading_text = read_text(run_dir / "grading.json")
-    grading = json.loads(grading_text) if grading_text else {}
-    metadata_text = read_text(run_dir.parent.parent / "eval_metadata.json")
-    metadata = json.loads(metadata_text) if metadata_text else {}
+    grading = load_json_file(run_dir / "grading.json", {})
+    metadata = load_json_file(run_dir.parent.parent / "eval_metadata.json", {})
     sections = split_sections(report_text)
-    overview, _ = parse_key_values(sections.get("1. 审查对象", ""))
-    conclusion_text = sections.get("2. 总体评分与结论", "")
-    conclusion, _ = parse_key_values(conclusion_text)
-    flow_header, flow_rows = extract_first_table(sections.get("3. 体验流程图", ""))
-    issue_header, issue_rows = extract_first_table(sections.get("5. 关键问题概览", ""))
-    industry_header, industry_rows = extract_first_table(
-        sections.get("8. 开源项目关键章节与业界实践检查", "")
+    overview, _ = parse_key_values(get_section_text(sections, "1. 审查对象", "审查对象"))
+    conclusion_text = get_section_text(
+        sections, "2. 总体评分与结论", "总体评分与结论"
     )
-    issues = parse_detailed_issues(sections.get("6. 详细问题", ""))
+    conclusion, _ = parse_key_values(conclusion_text)
+    flow_header, flow_rows = extract_first_table(
+        get_section_text(sections, "3. 体验流程图", "体验流程图")
+    )
+    issue_header, issue_rows = extract_first_table(
+        get_section_text(sections, "5. 关键问题概览", "关键问题概览")
+    )
+    industry_header, industry_rows = extract_first_table(
+        get_section_text(
+            sections,
+            "8. 开源项目关键章节与业界实践检查",
+            "开源项目关键章节与业界实践检查",
+        )
+    )
+    issues = parse_detailed_issues(get_section_text(sections, "6. 详细问题", "详细问题"))
     risks = parse_risks(conclusion_text)
     overview = {key: clean_value(value) for key, value in overview.items()}
     conclusion = {key: clean_value(value) for key, value in conclusion.items()}
+    flow_rows = normalize_table_rows(flow_header, flow_rows)
+    issue_rows = normalize_table_rows(issue_header, issue_rows)
+    industry_rows = normalize_table_rows(industry_header, industry_rows)
     commit = clean_value(overview.get("评审提交") or parse_commit(transcript_text))
     scenario_name = clean_value(
         metadata.get("eval_name")
+        or run_dir.name
         or run_dir.parent.parent.name.replace("eval-", " ").replace("-", " ").strip()
     ).replace("-", " ")
+    if not scenario_name:
+        scenario_name = "未命名场景"
     score = clean_value(extract_score(report_text) or conclusion.get("总体评分", ""))
     status = clean_value(conclusion.get("是否按文档走通", ""))
     refs = build_ref_map([report_text, transcript_text], repo_root)
@@ -340,12 +429,18 @@ def scenario_from_run_dir(run_dir: Path, repo_root: Path) -> dict:
         "industry_header": industry_header,
         "industry_rows": industry_rows,
         "issues": issues,
-        "newbie_notes": parse_list(sections.get("7. 新手友好度观察", "")),
-        "positive_notes": parse_list(sections.get("9. 正向观察", ""))
-        or parse_list(sections.get("8. 正向观察", "")),
-        "priority_fixes": parse_list(sections.get("10. 优先修复建议", ""))
-        or parse_list(sections.get("9. 优先修复建议", "")),
-        "appendix": sections.get("11. 附录", "") or sections.get("10. 附录", ""),
+        "newbie_notes": parse_list(
+            get_section_text(sections, "7. 新手友好度观察", "新手友好度观察")
+        ),
+        "positive_notes": parse_list(
+            get_section_text(sections, "9. 正向观察", "8. 正向观察", "正向观察")
+        ),
+        "priority_fixes": parse_list(
+            get_section_text(
+                sections, "10. 优先修复建议", "9. 优先修复建议", "优先修复建议"
+            )
+        ),
+        "appendix": get_section_text(sections, "11. 附录", "10. 附录", "附录"),
         "grading": grading,
         "refs": refs,
         "commit": commit,
@@ -355,6 +450,7 @@ def scenario_from_run_dir(run_dir: Path, repo_root: Path) -> dict:
 def render_table(
     headers: list[str], rows: list[list[str]], table_type: str, ref_map: dict[str, dict]
 ) -> str:
+    rows = normalize_table_rows(headers, rows)
     if not headers or not rows:
         return ""
     parts = [f'<table class="report-table {table_type}"><thead><tr>']
@@ -837,12 +933,14 @@ def build_overall_findings(scenarios: list[dict]) -> list[str]:
     top_issue_texts = []
     seen = set()
     for scenario in scenarios:
-        for row in scenario.get("issue_rows", [])[:3]:
-            if len(row) >= 5 and row[4] not in seen:
-                seen.add(row[4])
-                top_issue_texts.append(row[4])
+        summary = scenario_top_issue(scenario)
+        if summary != "未识别关键问题" and summary not in seen:
+            seen.add(summary)
+            top_issue_texts.append(summary)
     for text in top_issue_texts[:3]:
         findings.append(text)
+    if not top_issue_texts:
+        findings.append("当前未从问题概览或详细问题中识别出明确的关键问题，报告可能缺少该章节或仅输出了空表头。")
     return findings
 
 
@@ -887,14 +985,14 @@ def build_index_html(
         "<section class='section'><h2>场景目录</h2><div class='scenario-grid'>"
     )
     for scenario in scenarios:
-        filename = page_links[scenario["scenario_name"]]
+        filename = scenario.get("page_filename") or page_links.get(
+            scenario["scenario_name"], "#"
+        )
         display_name = scenario_display_name(scenario["scenario_name"])
         meaning = scenario_meaning(scenario["scenario_name"])
         status = scenario.get("status", "")
         score = scenario.get("score", "")
-        top_issue = scenario.get("issue_rows", [["", "", "", "", "未识别关键问题"]])[0][
-            4
-        ]
+        top_issue = scenario_top_issue(scenario)
         parts.append(
             f"<a class='scenario-card' href='{html.escape(filename)}'><h3>{html.escape(display_name)}</h3>"
         )
@@ -1091,12 +1189,13 @@ def main() -> None:
     for idx, scenario in enumerate(scenarios, start=1):
         filename = f"scenario-{idx}-{slugify(scenario['scenario_name'])}.html"
         page_links[scenario["scenario_name"]] = filename
+        scenario["page_filename"] = filename
 
     index_html = build_index_html(scenarios, args.title, page_links)
     output_path.write_text(index_html, encoding="utf-8")
 
     for scenario in scenarios:
-        scenario_path = output_path.parent / page_links[scenario["scenario_name"]]
+        scenario_path = output_path.parent / scenario["page_filename"]
         scenario_html = build_scenario_html(
             scenario, args.title, page_links, output_path.name
         )

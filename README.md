@@ -11,6 +11,7 @@ It is designed for code agents such as Claude Code / OpenCode. Given a repositor
 - Prefers real execution over paper review
 - Uses isolated environments when possible, such as Docker, `uv`, `venv`, or `conda`
 - Avoids silently fixing missing steps in the docs
+- Treats “had to read source code / scripts / CI / Dockerfile to infer the next step” as a documentation completeness problem, not as proof that the docs are sufficient
 - Produces a report covering:
   - usability
   - correctness
@@ -34,13 +35,13 @@ Use this skill when you want an agent to do things like:
 The skill is optimized to generate a structured review report, typically including:
 
 - an overall score
-- a high-level conclusion
+- a high-level conclusion that clearly states the reviewed branch and commit id
 - a step-by-step experience flow
 - a problem summary table
 - detailed issues with exact doc locations, observed behavior, impact, and recommended fixes
 - notes on newcomer experience and open source documentation best practices
 
-When needed, the bundled script can also render a more polished HTML report from the generated Markdown output.
+When needed, the bundled script can also render a more polished HTML report set from the generated Markdown output. Put those generated HTML files in a dedicated report folder, because a single review may include an overview page plus one or more scenario detail pages.
 
 ## Repository Structure
 
@@ -82,7 +83,7 @@ These are useful if you want to:
 
 A helper script that converts generated Markdown review outputs into a more readable HTML report layout.
 
-This is useful when you want to share results with humans in a cleaner format than raw Markdown.
+This is useful when you want to share results with humans in a cleaner format than raw Markdown. It writes an overview HTML page plus sibling scenario detail HTML pages into the same output folder.
 
 ## How the Skill Works
 
@@ -92,13 +93,14 @@ At a high level, the skill asks the agent to:
 2. Confirm environment constraints and already-installed prerequisites
 3. Choose the least disruptive execution strategy
 4. Follow the documented steps literally
-5. Record blockers, ambiguities, unsafe assumptions, and missing guidance
+5. Record blockers, ambiguities, unsafe assumptions, missing guidance, and any places where code-reading was required to infer undocumented steps
 6. Summarize findings in a structured review report
 
 Important behavior:
 
 - If the user says some prerequisites are already installed, the skill should verify and continue instead of reinstalling them
 - If the host OS does not match the target doc path and Docker or another isolated option is available, the skill should prefer a closer target environment and explicitly record that as an execution deviation
+- If continuing requires reading source code, scripts, CI, Dockerfile, Makefile, or tests to infer how to install, start, configure, or verify the project, the skill should report that as a documentation completeness issue instead of treating it as “docs passed”
 - If the docs require secrets, paid services, internal networks, or risky global changes, the skill should stop and report the blocker clearly
 
 ## Example Prompts

@@ -174,8 +174,25 @@ def parse_detailed_issues(section_text: str) -> list[dict[str, str]]:
 
 
 def parse_commit(text: str) -> str:
-    match = re.search(r"([0-9a-f]{40})", text)
-    return match.group(1) if match else ""
+    for candidate in re.findall(r"\b([0-9a-f]{7,40})\b", text, re.IGNORECASE):
+        if len(candidate) == 40 or re.search(r"[a-f]", candidate, re.IGNORECASE):
+            return candidate
+    return ""
+
+
+def parse_branch(text: str) -> str:
+    cleaned = clean_value(text)
+    if not cleaned:
+        return ""
+    commit = parse_commit(cleaned)
+    if commit:
+        cleaned = re.sub(rf"\b{re.escape(commit)}\b", "", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"(?i)\b(commit(?:\s+id)?|sha|revision)\b", "", cleaned)
+    cleaned = re.sub(r"[()@,，:/|]+", " ", cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    if cleaned.lower() in {"unknown", "n/a", "na"}:
+        return ""
+    return cleaned
 
 
 def extract_score(text: str) -> str:
@@ -402,7 +419,29 @@ def scenario_from_run_dir(run_dir: Path, repo_root: Path) -> dict:
     flow_rows = normalize_table_rows(flow_header, flow_rows)
     issue_rows = normalize_table_rows(issue_header, issue_rows)
     industry_rows = normalize_table_rows(industry_header, industry_rows)
-    commit = clean_value(overview.get("评审提交") or parse_commit(transcript_text))
+    baseline_text = first_nonempty(
+        overview.get("评审基线", ""),
+        overview.get("审查基线", ""),
+        overview.get("评审分支和commit id", ""),
+        overview.get("审查分支和commit id", ""),
+        conclusion.get("结论基线", ""),
+    )
+    branch = clean_value(
+        first_nonempty(
+            overview.get("评审分支", ""),
+            overview.get("审查分支", ""),
+            parse_branch(baseline_text),
+        )
+    )
+    commit = clean_value(
+        first_nonempty(
+            overview.get("评审提交", ""),
+            overview.get("评审 commit id", ""),
+            overview.get("审查提交", ""),
+            parse_commit(baseline_text),
+            parse_commit(transcript_text),
+        )
+    )
     scenario_name = clean_value(
         metadata.get("eval_name")
         or run_dir.name
@@ -443,6 +482,7 @@ def scenario_from_run_dir(run_dir: Path, repo_root: Path) -> dict:
         "appendix": get_section_text(sections, "11. 附录", "10. 附录", "附录"),
         "grading": grading,
         "refs": refs,
+        "branch": branch,
         "commit": commit,
     }
 
@@ -954,8 +994,14 @@ def build_index_html(
             scores.append(int(match.group(1)))
     avg_score = round(sum(scores) / len(scores)) if scores else None
     repo = scenarios[0]["overview"].get("仓库", "") if scenarios else ""
+    branches = sorted({s.get("branch", "") for s in scenarios if s.get("branch", "")})
     commits = sorted({s.get("commit", "") for s in scenarios if s.get("commit", "")})
-    commit_text = commits[0] if len(commits) == 1 else f"{len(commits)} 个提交快照"
+    branch_text = (
+        branches[0] if len(branches) == 1 else f"{len(branches)} 个评审分支" if branches else ""
+    )
+    commit_text = (
+        commits[0] if len(commits) == 1 else f"{len(commits)} 个提交快照" if commits else ""
+    )
 
     parts = [
         "<!DOCTYPE html><html lang='zh'><head><meta charset='utf-8'>",
@@ -966,6 +1012,10 @@ def build_index_html(
     if repo:
         parts.append(
             f"<div><strong>仓库：</strong><a href='{html.escape(repo)}'>{html.escape(repo)}</a></div>"
+        )
+    if branch_text:
+        parts.append(
+            f"<div><strong>评审分支：</strong>{html.escape(branch_text)}</div>"
         )
     if commit_text:
         parts.append(
@@ -1043,6 +1093,7 @@ def build_scenario_html(
         ("总体评分", scenario.get("score", "")),
         ("走通状态", scenario.get("status", "")),
         ("仓库链接", overview.get("仓库", "")),
+        ("评审分支", scenario.get("branch", "") or overview.get("评审分支", "")),
         ("评审提交", scenario.get("commit", "") or overview.get("评审提交", "")),
         ("审查时间", overview.get("审查时间", "")),
         ("体验环境", overview.get("体验环境", "")),
@@ -1163,7 +1214,7 @@ def build_scenario_html(
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Render final single-page HTML report for document UX review"
+        description="Render a document UX review HTML report set (overview page plus scenario detail pages)"
     )
     parser.add_argument(
         "--run-dir",
@@ -1174,7 +1225,11 @@ def main() -> None:
     parser.add_argument(
         "--repo-root", required=True, help="Local repository root for source excerpts"
     )
-    parser.add_argument("--output", required=True, help="Output HTML path")
+    parser.add_argument(
+        "--output",
+        required=True,
+        help="Overview HTML path inside the report output folder; scenario pages will be written beside it",
+    )
     parser.add_argument("--title", default="文档体验审查最终报告", help="Page title")
     args = parser.parse_args()
 
